@@ -1,5 +1,6 @@
-// HD108 — WiFi + OTA + white wave animation
+// HD108 LED Controller — WiFi + OTA + Web GUI
 #include <WiFi.h>
+#include <WebServer.h>
 #include <ArduinoOTA.h>
 
 #define SDI_PIN 8
@@ -9,6 +10,18 @@
 const char* ssid = "HAL";
 const char* password = "helloworld";
 
+WebServer server(80);
+
+// LED state
+uint8_t mode = 1;         // 0=off, 1=solid, 2=wave, 3=rainbow, 4=noise, 5=breathe
+uint16_t colorR = 65535;
+uint16_t colorG = 65535;
+uint16_t colorB = 65535;
+uint8_t brightness = 31;
+uint8_t speed_val = 3;
+bool power = true;
+
+// --- HD108 SPI ---
 void spiWrite(uint8_t b) {
   for (int bit = 7; bit >= 0; bit--) {
     digitalWrite(SDI_PIN, (b >> bit) & 1);
@@ -25,11 +38,16 @@ void endFrame() {
   for (int i = 0; i < (NUM_LEDS / 2) + 1; i++) spiWrite(0x00);
 }
 
-void sendLED(uint8_t brightness, uint16_t r, uint16_t g, uint16_t b) {
+void sendLED(uint8_t br, uint16_t r, uint16_t g, uint16_t b) {
+  // Per-channel brightness: zero current on channels with no color
+  // Bit order: [1][cl_red:5][cl_green:5][cl_blue:5]
+  uint8_t cr = r > 0 ? br : 0;
+  uint8_t cg = g > 0 ? br : 0;
+  uint8_t cb = b > 0 ? br : 0;
   uint16_t header = 0x8000
-    | ((brightness & 0x1F) << 10)
-    | ((brightness & 0x1F) << 5)
-    | (brightness & 0x1F);
+    | ((cr & 0x1F) << 10)
+    | ((cg & 0x1F) << 5)
+    | (cb & 0x1F);
   spiWrite(header >> 8);
   spiWrite(header & 0xFF);
   spiWrite(r >> 8);
@@ -62,27 +80,147 @@ uint8_t sin8(uint8_t x) {
   return s[x];
 }
 
+// --- Web page ---
+const char HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HD108 LED</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#111;color:#eee;font-family:-apple-system,system-ui,sans-serif;
+  padding:20px;max-width:420px;margin:0 auto}
+h1{font-size:18px;font-weight:400;margin-bottom:24px;color:#888;letter-spacing:2px}
+.card{background:#1a1a1a;border-radius:12px;padding:20px;margin-bottom:16px}
+.row{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+.row:last-child{margin-bottom:0}
+label{font-size:13px;color:#999;text-transform:uppercase;letter-spacing:1px}
+input[type=range]{-webkit-appearance:none;width:100%;height:4px;border-radius:2px;
+  background:#333;outline:none;margin-top:8px}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;height:20px;
+  border-radius:50%;background:#fff;cursor:pointer}
+input[type=color]{-webkit-appearance:none;border:none;width:60px;height:40px;
+  border-radius:8px;cursor:pointer;background:transparent}
+input[type=color]::-webkit-color-swatch-wrapper{padding:0}
+input[type=color]::-webkit-color-swatch{border:2px solid #333;border-radius:8px}
+.modes{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.mode{background:#222;border:2px solid #333;border-radius:8px;padding:12px 0;
+  text-align:center;font-size:12px;color:#999;cursor:pointer;transition:all .15s}
+.mode.active{border-color:#fff;color:#fff;background:#2a2a2a}
+.mode:hover{border-color:#666}
+.power{width:100%;padding:14px;border-radius:10px;border:none;font-size:14px;
+  font-weight:600;cursor:pointer;letter-spacing:1px;transition:all .15s}
+.power.on{background:#fff;color:#111}
+.power.off{background:#333;color:#666}
+.val{font-size:13px;color:#fff;min-width:30px;text-align:right}
+</style>
+</head>
+<body>
+<h1>HD108 LED CONTROL</h1>
+
+<div class="card">
+  <button class="power on" id="pwr" onclick="togglePower()">ON</button>
+</div>
+
+<div class="card">
+  <label>Color</label>
+  <div class="row" style="margin-top:12px">
+    <input type="color" id="clr" value="#ffffff" oninput="sendColor(this.value)">
+    <div style="display:flex;gap:8px">
+      <div style="width:28px;height:28px;border-radius:50%;background:#ff0000;cursor:pointer;border:2px solid #333" onclick="setColor('#ff0000')"></div>
+      <div style="width:28px;height:28px;border-radius:50%;background:#00ff00;cursor:pointer;border:2px solid #333" onclick="setColor('#00ff00')"></div>
+      <div style="width:28px;height:28px;border-radius:50%;background:#0000ff;cursor:pointer;border:2px solid #333" onclick="setColor('#0000ff')"></div>
+      <div style="width:28px;height:28px;border-radius:50%;background:#ff8800;cursor:pointer;border:2px solid #333" onclick="setColor('#ff8800')"></div>
+      <div style="width:28px;height:28px;border-radius:50%;background:#ffffff;cursor:pointer;border:2px solid #333" onclick="setColor('#ffffff')"></div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row"><label>Brightness</label><span class="val" id="brv">31</span></div>
+  <input type="range" id="br" min="1" max="31" value="31" oninput="sendVal()">
+  <div class="row" style="margin-top:16px"><label>Speed</label><span class="val" id="spv">3</span></div>
+  <input type="range" id="sp" min="1" max="15" value="3" oninput="sendVal()">
+</div>
+
+<div class="card">
+  <label>Animation</label>
+  <div class="modes" style="margin-top:12px">
+    <div class="mode active" data-m="1" onclick="setMode(1)">Solid</div>
+    <div class="mode" data-m="2" onclick="setMode(2)">Wave</div>
+    <div class="mode" data-m="3" onclick="setMode(3)">Rainbow</div>
+    <div class="mode" data-m="4" onclick="setMode(4)">Noise</div>
+    <div class="mode" data-m="5" onclick="setMode(5)">Breathe</div>
+    <div class="mode" data-m="6" onclick="setMode(6)">Chase</div>
+  </div>
+</div>
+
+<script>
+let t;
+function send(p){
+  clearTimeout(t);
+  t=setTimeout(()=>fetch('/api/set?'+p),30);
+}
+function togglePower(){
+  let b=document.getElementById('pwr');
+  let on=b.classList.contains('on');
+  b.className='power '+(on?'off':'on');
+  b.textContent=on?'OFF':'ON';
+  send('power='+(on?0:1));
+}
+function sendColor(c){
+  document.getElementById('clr').value=c;
+  let r=parseInt(c.substr(1,2),16),g=parseInt(c.substr(3,2),16),b=parseInt(c.substr(5,2),16);
+  send('r='+r+'&g='+g+'&b='+b);
+}
+function setColor(c){sendColor(c)}
+function sendVal(){
+  let br=document.getElementById('br').value;
+  let sp=document.getElementById('sp').value;
+  document.getElementById('brv').textContent=br;
+  document.getElementById('spv').textContent=sp;
+  send('brightness='+br+'&speed='+sp);
+}
+function setMode(m){
+  document.querySelectorAll('.mode').forEach(e=>e.classList.remove('active'));
+  document.querySelector('[data-m="'+m+'"]').classList.add('active');
+  send('mode='+m);
+}
+</script>
+</body>
+</html>
+)rawliteral";
+
+// --- API handler ---
+void handleSet() {
+  if (server.hasArg("power")) power = server.arg("power").toInt();
+  if (server.hasArg("r")) colorR = server.arg("r").toInt() * 257;  // 8-bit to 16-bit
+  if (server.hasArg("g")) colorG = server.arg("g").toInt() * 257;
+  if (server.hasArg("b")) colorB = server.arg("b").toInt() * 257;
+  if (server.hasArg("brightness")) brightness = server.arg("brightness").toInt();
+  if (server.hasArg("speed")) speed_val = server.arg("speed").toInt();
+  if (server.hasArg("mode")) mode = server.arg("mode").toInt();
+  server.send(200, "text/plain", "ok");
+}
+
+// --- WiFi connect ---
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
   delay(100);
-
-  // Scan for strongest HAL
   int n = WiFi.scanNetworks();
-  int bestIdx = -1;
-  int bestRSSI = -999;
+  int bestIdx = -1, bestRSSI = -999;
   for (int i = 0; i < n; i++) {
     if (WiFi.SSID(i) == "HAL" && WiFi.RSSI(i) > bestRSSI) {
       bestRSSI = WiFi.RSSI(i);
       bestIdx = i;
     }
   }
-
-  if (bestIdx >= 0) {
+  if (bestIdx >= 0)
     WiFi.begin(ssid, password, WiFi.channel(bestIdx), WiFi.BSSID(bestIdx));
-  } else {
+  else
     WiFi.begin(ssid, password);
-  }
 
   int attempts = 0;
   while (WiFi.status() != WL_CONNECTED && attempts < 30) {
@@ -93,48 +231,109 @@ void connectWiFi() {
 
 void setup() {
   Serial.begin(115200);
-
   pinMode(SDI_PIN, OUTPUT);
   pinMode(CKI_PIN, OUTPUT);
   digitalWrite(SDI_PIN, LOW);
   digitalWrite(CKI_PIN, LOW);
 
-  // Connect WiFi — wait before starting animation
   connectWiFi();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("WiFi connected. IP: ");
+    Serial.print("IP: ");
     Serial.println(WiFi.localIP());
 
     ArduinoOTA.setHostname("xiao-led");
     ArduinoOTA.begin();
-    Serial.println("OTA ready");
-  } else {
-    Serial.println("WiFi failed — running without OTA");
+
+    server.on("/", []() { server.send(200, "text/html", HTML); });
+    server.on("/api/set", handleSet);
+    server.begin();
+    Serial.println("Web server ready");
   }
 }
 
 void loop() {
-  // Handle OTA updates
-  if (WiFi.status() == WL_CONNECTED) {
-    ArduinoOTA.handle();
-  }
+  server.handleClient();
+  ArduinoOTA.handle();
 
   static uint16_t t = 0;
 
   startFrame();
-  for (int i = 0; i < NUM_LEDS; i++) {
-    uint8_t raw = sin8((uint8_t)(i * 2 - t));
-    uint32_t x = raw;
-    uint32_t x2 = x * x;
-    uint32_t eased = (3 * x2 - ((2 * x2 * x) >> 8)) >> 8;
-    if (eased > 255) eased = 255;
-    uint32_t crushed = (eased * eased) >> 8;
-    uint16_t val = (uint16_t)crushed << 8;
-    sendLED(31, val, val, val);
-  }
-  endFrame();
 
-  t += 1;
-  yield();  // let WiFi/OTA process
+  if (!power) {
+    for (int i = 0; i < NUM_LEDS; i++) sendLED(0, 0, 0, 0);
+  }
+  else if (mode == 1) {
+    // Solid
+    for (int i = 0; i < NUM_LEDS; i++) sendLED(brightness, colorR, colorG, colorB);
+  }
+  else if (mode == 2) {
+    // Wave
+    for (int i = 0; i < NUM_LEDS; i++) {
+      uint8_t raw = sin8((uint8_t)(i * 2 - t));
+      uint32_t x = raw;
+      uint32_t x2 = x * x;
+      uint32_t eased = (3 * x2 - ((2 * x2 * x) >> 8)) >> 8;
+      if (eased > 255) eased = 255;
+      uint32_t crushed = (eased * eased) >> 8;
+      sendLED(brightness,
+        (uint16_t)((uint32_t)colorR * crushed >> 8),
+        (uint16_t)((uint32_t)colorG * crushed >> 8),
+        (uint16_t)((uint32_t)colorB * crushed >> 8));
+    }
+  }
+  else if (mode == 3) {
+    // Rainbow
+    for (int i = 0; i < NUM_LEDS; i++) {
+      uint8_t hue = (uint8_t)(i * 2 + t);
+      uint8_t region = hue / 43;
+      uint8_t rem = (hue - region * 43) * 6;
+      uint16_t r, g, b;
+      switch (region) {
+        case 0: r=65535; g=(uint16_t)rem<<8; b=0; break;
+        case 1: r=(uint16_t)(255-rem)<<8; g=65535; b=0; break;
+        case 2: r=0; g=65535; b=(uint16_t)rem<<8; break;
+        case 3: r=0; g=(uint16_t)(255-rem)<<8; b=65535; break;
+        case 4: r=(uint16_t)rem<<8; g=0; b=65535; break;
+        default: r=65535; g=0; b=(uint16_t)(255-rem)<<8; break;
+      }
+      sendLED(brightness, r, g, b);
+    }
+  }
+  else if (mode == 4) {
+    // Noise
+    for (int i = 0; i < NUM_LEDS; i++) {
+      uint16_t v = i * 137 + t * 251;
+      v = (v << 3) ^ (v >> 5);
+      v = v * 73 + 197;
+      uint8_t val = (uint8_t)((v ^ (v >> 8)) & 0xFF);
+      sendLED(brightness,
+        (uint16_t)((uint32_t)colorR * val >> 8),
+        (uint16_t)((uint32_t)colorG * val >> 8),
+        (uint16_t)((uint32_t)colorB * val >> 8));
+    }
+  }
+  else if (mode == 5) {
+    // Breathe
+    uint8_t breath = sin8((uint8_t)(t / 2));
+    uint32_t b32 = (uint32_t)breath * breath >> 8;
+    for (int i = 0; i < NUM_LEDS; i++) {
+      sendLED(brightness,
+        (uint16_t)((uint32_t)colorR * b32 >> 8),
+        (uint16_t)((uint32_t)colorG * b32 >> 8),
+        (uint16_t)((uint32_t)colorB * b32 >> 8));
+    }
+  }
+  else if (mode == 6) {
+    // Chase
+    for (int i = 0; i < NUM_LEDS; i++) {
+      bool on = ((i + t) % 12) < 4;
+      if (on) sendLED(brightness, colorR, colorG, colorB);
+      else sendLED(0, 0, 0, 0);
+    }
+  }
+
+  endFrame();
+  t += speed_val;
+  yield();
 }
